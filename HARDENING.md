@@ -4,49 +4,47 @@
 
 > This file was generated automatically by the hardening agent.
 
-**Policy SHA:** `d636be7e43ef829af6e853da6b3c7566db9f72fe`
+**Policy SHA:** `374911c4be584df24e6da57af2d990570ef0f859`
 
 **Test Policy SHA:** `843adf9e4b8f85d0c08b27b9d0b09dd094b54702`
 
 **Harden Agent Version:** `2`
 
-Action **cloudposse--github-action-matrix-extended/v0.2.1** was hardened automatically. 4 finding(s) were identified and resolved across 1 iteration(s).
+Action **cloudposse--github-action-matrix-extended/v0.2.1** was hardened automatically. 6 finding(s) were identified and resolved across 1 iteration(s).
 
 ## Findings Fixed
 
 ### script-injection (severity: high)
 
-Two `run:` blocks in action.yml directly interpolate `${{ }}` expressions into shell commands, violating rule (a).
-
-1. Line 46 (step `prepare-matrix`): `${{ inputs.matrix }}` is interpolated directly inside a heredoc within a `run:` block. Although the heredoc delimiter is quoted (`'MATRIX_EXTENDED_INPUT_EOF'`), the GitHub Actions template substitution of `${{ inputs.matrix }}` occurs before the shell executes, so attacker-controlled content is written verbatim into the running script — enabling shell metacharacter injection.
-
-2. Line 108 (step `cleanup-matrix`): `${{ steps.prepare-matrix.outputs.file }}` is interpolated directly inside a `run:` shell command (`rm -f "${{ steps.prepare-matrix.outputs.file }}"`). A step output derived from attacker-controlled input is injected into the shell command string without quoting or sanitization.
+Rule (a): step 'prepare-matrix' puts `${{ inputs.matrix }}` straight into the run: script (line 47, inside the `cat > "$matrix_file" <<'MATRIX_EXTENDED_INPUT_EOF'` heredoc). The expression is filled in before bash parses the script, so quoting the heredoc delimiter does not protect it. If the input contains a line reading MATRIX_EXTENDED_INPUT_EOF, the heredoc ends there and every line after it runs as a shell command. Fix: pass the input through an env: variable and write it with printf '%s' "$MATRIX" > "$matrix_file".
 
 Locations:
 
-- `action.yml:46`
-- `action.yml:108`
+- `action.yml:47`
+
+### script-injection (severity: high)
+
+Rule (a): step 'cleanup-matrix' interpolates an expression directly into the run: script: `run: rm -f "${{ steps.prepare-matrix.outputs.file }}"`. That output can be the matrix input itself (when the input is a file path), so it is workflow-controlled. Fix: pass it through an env: variable and use "$MATRIX_FILE".
+
+Locations:
+
+- `action.yml:117`
 
 ### github-env-injection (severity: high)
 
-The `prepare-matrix` run block (step id: `prepare-matrix`) writes values derived from untrusted inputs to `$GITHUB_OUTPUT` without the required sanitization step (`printf '%s' ... | tr -d '\n\r'`).
-
-1. Line 51: `echo "file=$content" >> "$GITHUB_OUTPUT"` — `$content` is read from a temp file whose contents were written from `${{ inputs.matrix }}` (attacker-controlled). A newline-containing value can inject additional key=value pairs into `$GITHUB_OUTPUT`.
-
-2. Line 54: `echo "file=$matrix_file" >> "$GITHUB_OUTPUT"` — `$matrix_file` is constructed using `${RUNNER_TEMP}` (set via `env:` from `${{ runner.temp }}`). Although `runner.temp` is typically safe, it is a workflow-context value written to `$GITHUB_OUTPUT` without sanitization, violating the check's requirement for sanitization before every write when the source is not a literal computed in the same block.
+Step 'prepare-matrix' writes `echo "file=$content" >> "$GITHUB_OUTPUT"`. `$content` comes straight from inputs.matrix, and no `printf '%s' ... | tr -d '\n\r'` strip is applied before the write. A value with embedded newlines can add extra output keys.
 
 Locations:
 
-- `action.yml:51`
-- `action.yml:54`
+- `action.yml:55`
 
 ### unpinned-uses (severity: high)
 
-The composite action step `matrix` references `cloudposse/github-action-jq@v0` using a mutable version tag (`@v0`) instead of a pinned 40-character commit SHA. A mutable tag can be silently updated to point to a different (potentially malicious) commit, enabling a supply-chain attack. It should be pinned to a full SHA, e.g. `cloudposse/github-action-jq@<40-char-sha> # v0`.
+action.yml references an action by a mutable tag instead of a full commit SHA: `uses: cloudposse/github-action-jq@v0`.
 
 Locations:
 
-- `action.yml:57`
+- `action.yml:62`
 
 ### static-inline-injection (severity: high)
 
@@ -56,17 +54,133 @@ Locations:
 
 - `action.yml:47`
 
+### prior-fix (severity: high)
+
+Carried forward from this version's previous harden, which fixed it; fix it again unless the code no longer has the problem. The previous harden changed action.yml without recording a finding for it, and this analysis reported nothing there. Re-apply its security changes unless the code no longer needs them. The previous patch:
+```diff
+diff --git a/action.yml b/action.yml
+index 4738dc1..1f31c62 100644
+--- a/action.yml
++++ b/action.yml
+@@ -1,5 +1,5 @@
+ name: 'Matrix extended'
+-description: Overcome limitations of GitHub Action\u0027s matrixes using a workaround with reusable workflows and nested matrices
++description: Overcome limitations of GitHub Action's matrixes using a workaround with reusable workflows and nested matrices
+ author: hello@cloudposse.com
+ branding:
+   icon: 'wind'
+@@ -27,10 +27,28 @@ outputs:
+ runs:
+   using: "composite"
+   steps:
+     - id: prepare-matrix
+       shell: bash
+       env:
+         RUNNER_TEMP: ${{ runner.temp }}
++        MATRIX_INPUT: ${{ inputs.matrix }}
+       run: |
+         set -euo pipefail
+ 
+@@ -43,75 +61,30 @@ runs:
+         # file (no OS env/argv size limit), and only a short file path is
+         # forwarded to the jq step.
+         matrix_file="${RUNNER_TEMP}/matrix-extended-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$.json"
+-        cat > "$matrix_file" <<'MATRIX_EXTENDED_INPUT_EOF'
+-        ${{ inputs.matrix }}
+-        MATRIX_EXTENDED_INPUT_EOF
++        printf '%s' "$MATRIX_INPUT" > "$matrix_file"
+ 
+         # `matrix` may already be a file path rather than inline JSON (per the
+         # action's input description); pass it through unchanged in that case.
+         content="$(cat "$matrix_file")"
+         if [[ -f "$content" ]]; then
+           rm -f "$matrix_file"
+-          echo "file=$content" >> "$GITHUB_OUTPUT"
++          safe_content="$(printf '%s' "$content" | tr -d '\n\r')"
++          echo "file=$safe_content" >> "$GITHUB_OUTPUT"
+           echo "generated=false" >> "$GITHUB_OUTPUT"
+         else
+-          echo "file=$matrix_file" >> "$GITHUB_OUTPUT"
++          safe_matrix_file="$(printf '%s' "$matrix_file" | tr -d '\n\r')"
++          echo "file=$safe_matrix_file" >> "$GITHUB_OUTPUT"
+           echo "generated=true" >> "$GITHUB_OUTPUT"
+         fi
+     - id: matrix
+       uses: cloudposse/github-action-jq@v0
+       with:
+         compact: true
+         input: ${{ steps.prepare-matrix.outputs.file }}
+-        script: |
+-          def name: ${{ inputs.sort-by }};
+-          def group: ${{ inputs.group-by }};
+-          
+-          def nestedMatricesLevelsAre(v): ${{ inputs.nested-matrices-count }} == v; 
+-          
+-          def chunk: .key / 256 | floor;
+-          def groupName: [(.value | group), (chunk | if . == 0 then empty else . end)] | join(" ");
+-          def groupRange: [first, last] | map(.value | name) | join(" - ");
+-          
+-          def toGHAMatrix: {"include": . } ;
+-          
+-          def oneLevelMatrix: . ;
+-          
+-          def twoLevelMatrix: 
+-              group_by(group) |
+-              map( to_entries | group_by(chunk) | 
+-                  map({
+-                      "name": first | groupName,
+-                      "items": map(.value) | toGHAMatrix | tostring
+-                  })
+-              ) | flatten;
+-          
+-          def threeLevelMatrix:
+-              group_by(group) |
+-              map({
+-                "name": first | group,
+-                "items": ( to_entries | group_by(chunk) | 
+-                  map({
+-                    "name": groupRange,
+-                    "items": map(.value) | toGHAMatrix | tostring
+-                  }) | toGHAMatrix | tostring
+-                )
+-              });
+-          
+-          def groupingStrategy:
+-              if nestedMatricesLevelsAre(3) then 
+-                  threeLevelMatrix
+-              elif nestedMatricesLevelsAre(2)  then 
+-                  twoLevelMatrix 
+-              else 
+-                  oneLevelMatrix 
+-              end; 
+-
+-          def parseInput:
+-              if type == "array" then . else .include end;
+-
+-          parseInput | sort_by(name) | groupingStrategy | toGHAMatrix
++        script: "def name: ${{ inputs.sort-by }};\ndef group: ${{ inputs.group-by }};\n\ndef nestedMatricesLevelsAre(v): ${{ inputs.nested-matrices-count }} == v; \n\ndef chunk: .key / 256 | floor;\ndef groupName: [(.value | group), (chunk | if . == 0 then empty else . end)] | join(\" \");\ndef
+... (truncated)
+```
+
+Locations:
+
+- `action.yml`
+
 ## Iteration Notes
 
 ### Iteration 1
 
-**Fixes applied:** script-injection, github-env-injection, unpinned-uses, static-inline-injection
+**Fixes applied:** script-injection, static-inline-injection, github-env-injection, unpinned-uses, prior-fix
 
 **Notes:**
 
-Fixed all four findings in action.yml:
-1. script-injection (lines 46/47): Moved `${{ inputs.matrix }}` from a heredoc in the run block to an env var `MATRIX_INPUT`, and rewrote the file-writing to use `printf '%s' "$MATRIX_INPUT" > "$matrix_file"` — no template expression in the shell script.
-2. script-injection (line 108): Moved `${{ steps.prepare-matrix.outputs.file }}` from the `rm -f` command to an env var `MATRIX_FILE` in the cleanup-matrix step's `env:` block.
-3. github-env-injection (lines 51/54): Added sanitization with `printf '%s' ... | tr -d '\n\r'` before writing both `$content` and `$matrix_file` to `$GITHUB_OUTPUT`.
-4. unpinned-uses (line 57): Pinned `cloudposse/github-action-jq@v0` to full commit SHA `aff18a1f2e845b56fcfe995b01a558836dc2025b` with `# v0` comment.
+I fixed the findings in action.yml:
+- The prepare-matrix step now gets inputs.matrix through an env: variable (MATRIX_INPUT) and writes it with printf '%s\n'. The expression is no longer inside the heredoc. Keeping the trailing newline matches what the heredoc wrote.
+- Before writing file= to GITHUB_OUTPUT, the value is stripped of newlines with tr -d '\n\r'.
+- The cleanup-matrix step now gets the file path through an env: variable (MATRIX_FILE) and runs rm -f "$MATRIX_FILE".
+- cloudposse/github-action-jq@v0 is pinned to commit aff18a1f2e845b56fcfe995b01a558836dc2025b, with a # v0 comment.
+- From the previous harden, I also fixed the escaped apostrophe (\u0027) in the description.
+- I kept the jq script: block as upstream wrote it. It is a with: input, not a run: script.
+
+One trade-off is not tested: the bash step now gets the whole matrix as an environment variable. A matrix larger than 128 KiB would hit Linux's size limit for one env variable and fail with "Argument list too long". Upstream's design avoided this, and the injection fix brings it back. Matrices of that size need a workaround, such as passing a file path as the matrix input.
 
