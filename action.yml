@@ -57,10 +57,10 @@ runs:
         # single env/argv string at 128 KiB (MAX_ARG_STRLEN), so a large inline
         # value makes the runner fail to even start the jq action's node
         # process ("Argument list too long"). Materializing it to a file here
-        # avoids that: the env var is written directly to a file (no OS argv
-        # size limit), and only a short file path is forwarded to the jq step.
+        # avoids that: the value is written to a file here, and only a short
+        # file path is forwarded to the jq step.
         matrix_file="${RUNNER_TEMP}/matrix-extended-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$.json"
-        printf '%s' "$MATRIX_INPUT" > "$matrix_file"
+        printf '%s\n' "$MATRIX_INPUT" > "$matrix_file"
 
         # `matrix` may already be a file path rather than inline JSON (per the
         # action's input description); pass it through unchanged in that case.
@@ -80,7 +80,54 @@ runs:
       with:
         compact: true
         input: ${{ steps.prepare-matrix.outputs.file }}
-        script: "def name: ${{ inputs.sort-by }};\ndef group: ${{ inputs.group-by }};\n\ndef nestedMatricesLevelsAre(v): ${{ inputs.nested-matrices-count }} == v; \n\ndef chunk: .key / 256 | floor;\ndef groupName: [(.value | group), (chunk | if . == 0 then empty else . end)] | join(\" \");\ndef groupRange: [first, last] | map(.value | name) | join(\" - \");\n\ndef toGHAMatrix: {\"include\": . } ;\n\ndef oneLevelMatrix: . ;\n\ndef twoLevelMatrix: \n    group_by(group) |\n    map( to_entries | group_by(chunk) | \n        map({\n            \"name\": first | groupName,\n            \"items\": map(.value) | toGHAMatrix | tostring\n        })\n    ) | flatten;\n\ndef threeLevelMatrix:\n    group_by(group) |\n    map({\n      \"name\": first | group,\n      \"items\": ( to_entries | group_by(chunk) | \n        map({\n          \"name\": groupRange,\n          \"items\": map(.value) | toGHAMatrix | tostring\n        }) | toGHAMatrix | tostring\n      )\n    });\n\ndef groupingStrategy:\n    if nestedMatricesLevelsAre(3) then \n        threeLevelMatrix\n    elif nestedMatricesLevelsAre(2)  then \n        twoLevelMatrix \n    else \n        oneLevelMatrix \n    end; \n\ndef parseInput:\n    if type == \"array\" then . else .include end;\n\nparseInput | sort_by(name) | groupingStrategy | toGHAMatrix\n"
+        script: |
+          def name: ${{ inputs.sort-by }};
+          def group: ${{ inputs.group-by }};
+          
+          def nestedMatricesLevelsAre(v): ${{ inputs.nested-matrices-count }} == v; 
+          
+          def chunk: .key / 256 | floor;
+          def groupName: [(.value | group), (chunk | if . == 0 then empty else . end)] | join(" ");
+          def groupRange: [first, last] | map(.value | name) | join(" - ");
+          
+          def toGHAMatrix: {"include": . } ;
+          
+          def oneLevelMatrix: . ;
+          
+          def twoLevelMatrix: 
+              group_by(group) |
+              map( to_entries | group_by(chunk) | 
+                  map({
+                      "name": first | groupName,
+                      "items": map(.value) | toGHAMatrix | tostring
+                  })
+              ) | flatten;
+          
+          def threeLevelMatrix:
+              group_by(group) |
+              map({
+                "name": first | group,
+                "items": ( to_entries | group_by(chunk) | 
+                  map({
+                    "name": groupRange,
+                    "items": map(.value) | toGHAMatrix | tostring
+                  }) | toGHAMatrix | tostring
+                )
+              });
+          
+          def groupingStrategy:
+              if nestedMatricesLevelsAre(3) then 
+                  threeLevelMatrix
+              elif nestedMatricesLevelsAre(2)  then 
+                  twoLevelMatrix 
+              else 
+                  oneLevelMatrix 
+              end; 
+
+          def parseInput:
+              if type == "array" then . else .include end;
+
+          parseInput | sort_by(name) | groupingStrategy | toGHAMatrix
     - id: cleanup-matrix
       if: always() && steps.prepare-matrix.outputs.generated == 'true'
       shell: bash
